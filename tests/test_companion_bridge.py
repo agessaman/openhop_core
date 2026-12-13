@@ -1780,6 +1780,22 @@ class TestRequestTimeoutCap:
         assert finish.await_args.kwargs["max_attempts"] == 1
         assert finish.await_args.kwargs["min_attempt_timeout_s"] == 0.01
 
+    @pytest.mark.parametrize(
+        "method, args",
+        [
+            ("send_login", ("password",)),
+            ("send_status_request", ()),
+            ("send_telemetry_request", ()),
+        ],
+    )
+    async def test_public_requests_reject_invalid_max_attempts(self, method, args):
+        bridge, injector, contact = self._bridge_with_contact()
+
+        with pytest.raises(TypeError, match="max_attempts must be an integer"):
+            await getattr(bridge, method)(contact.public_key, *args, max_attempts=2.5)
+
+        assert injector.calls == []
+
     async def test_default_request_accepts_original_continuation_signature(self, monkeypatch):
         bridge, injector, contact = self._bridge_with_contact()
 

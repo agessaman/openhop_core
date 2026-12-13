@@ -1195,6 +1195,14 @@ def send_request(request):
     return send
 
 
+@pytest.mark.parametrize("invalid_attempts", [2.5, True, False])
+async def test_invalid_max_attempts_rejected_before_send(send_request, invalid_attempts):
+    sender = _RetrySender()
+    with pytest.raises(TypeError, match="max_attempts must be an integer"):
+        await send_request(sender, _Proxy(), _always_timeout, max_attempts=invalid_attempts)
+    assert sender.sent == []
+
+
 @pytest.mark.parametrize(
     "options, out_path_len, floods",
     [
@@ -1231,18 +1239,26 @@ async def test_request_retry_routes(send_request, options, out_path_len, floods,
 
 
 @pytest.mark.parametrize(
-    "adaptive, options, budget, expected_waits",
+    "adaptive, options, budget, expected_waits, floods",
     [
-        (1.5, {}, None, [1.5, 1.5, 1.5]),
-        (1.5, {"min_attempt_timeout_s": 2.0}, None, [2.0, 2.0, 2.0]),
-        (3.0, {"min_attempt_timeout_s": 2.0}, None, [3.0, 3.0, 3.0]),
-        (1.5, {"min_attempt_timeout_s": 60.0}, None, [MAX_TIMEOUT_MILLIS / 1000] * 3),
-        (1.5, {"min_attempt_timeout_s": 4.0}, 2.0, [2.0]),
-        (1.5, {"min_attempt_timeout_s": 4.0}, 6.0, [4.0, 2.0]),
+        (1.5, {}, None, [1.5] * 3, [False, False, True]),
+        (1.5, {}, 0.0, [1.5] * 3, [False, False, True]),
+        (1.5, {}, -1.0, [1.5] * 3, [False, False, True]),
+        (1.5, {"min_attempt_timeout_s": 2.0}, None, [2.0] * 3, [False, False, True]),
+        (3.0, {"min_attempt_timeout_s": 2.0}, None, [3.0] * 3, [False, False, True]),
+        (
+            1.5,
+            {"min_attempt_timeout_s": 60.0},
+            None,
+            [MAX_TIMEOUT_MILLIS / 1000] * 3,
+            [False, False, True],
+        ),
+        (1.5, {"min_attempt_timeout_s": 4.0}, 2.0, [2.0], [False]),
+        (1.5, {"min_attempt_timeout_s": 4.0}, 6.0, [4.0, 2.0], [False, True]),
     ],
 )
 async def test_request_timeout_floor(
-    send_request, monkeypatch, adaptive, options, budget, expected_waits
+    send_request, monkeypatch, adaptive, options, budget, expected_waits, floods
 ):
     now = 100.0
     waits = []
@@ -1259,7 +1275,44 @@ async def test_request_timeout_floor(
 
     assert result["timeout"] is True
     assert waits == expected_waits
-    assert len(sender.sent) == len(expected_waits)
+    assert [pkt.is_route_flood() for pkt in sender.sent] == floods
+
+
+@pytest.mark.parametrize(
+    "budget, floods, expected_waits",
+    [
+        (10.0, [False, True], [5.9, 4.1]),
+        (15.0, [False, True], [5.9, 7.0]),
+        (20.0, [False, False, True], [5.9, 5.9, 7.0]),
+    ],
+)
+async def test_request_reserves_budget_for_final_flood(
+    send_request, monkeypatch, budget, floods, expected_waits
+):
+    now = 100.0
+    waits = []
+    tags = []
+    monkeypatch.setattr(base_send, "time", SimpleNamespace(monotonic=lambda: now))
+    sender = _RetrySender()
+    monkeypatch.setattr(
+        sender, "_response_timeout_s", lambda pkt, proxy: 7.0 if pkt.is_route_flood() else 5.9
+    )
+
+    async def wait(timeout_s):
+        nonlocal now
+        waits.append(timeout_s)
+        now += timeout_s
+        return {"timeout": True}
+
+    proxy = _Proxy(out_path=OUT_PATH[:1], out_path_len=1)
+    result = await send_request(
+        sender, proxy, wait, total_timeout_s=budget, response_tag_registered=tags.append
+    )
+
+    assert result == {"timeout": True}
+    assert [pkt.is_route_flood() for pkt in sender.sent] == floods
+    assert waits == pytest.approx(expected_waits)
+    assert tags == list(range(1, len(floods) + 1))
 
 
 async def test_request_budget_accounts_for_send_time(send_request, monkeypatch):

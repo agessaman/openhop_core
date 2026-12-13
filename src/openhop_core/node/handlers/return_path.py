@@ -78,9 +78,9 @@ Real routes frequently are not, and ``onPeerPathRecv`` overwrites
 ``client->out_path`` unconditionally (``BaseChatMesh.cpp``), so a wrong guess
 replaced a working route with a dead one and the peer then answered DIRECT into a
 void — leaving no flood reply to correct it. The timeout case is handled where the
-evidence can actually be obtained instead: the request itself is re-sent as a
-flood on retry (``_SendOpsMixin._build_retry_packet``), and the peer answers a
-flood request with a PATH-return, which is a real inbound path to teach from.
+evidence can actually be obtained instead: only the final retry forces a flood
+(``_SendOpsMixin._build_retry_packet``). The peer answers a flood request with a
+PATH-return carrying an observed inbound path to teach from.
 
 Not yet covered: firmware also re-teaches from ``onAckRecv``. A discrete ACK on
 the wire is a bare 4-byte CRC with no source hash, and openHop's dispatcher

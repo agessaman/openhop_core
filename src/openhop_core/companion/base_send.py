@@ -320,8 +320,6 @@ class _SendOpsMixin:
             # push, and the client retries on this timeout hint — the same model
             # firmware uses for anon/discovery (it returns est_timeout and the host
             # app re-issues). A short adaptive hint => fast client-driven retry.
-            # Keep the callback alive across a default retry window for these
-            # client-driven sends.
             timeout_s = self._response_timeout_s(pkt, proxy)
             self.register_binary_request(
                 tag_hex,
@@ -793,7 +791,11 @@ class _SendOpsMixin:
         max_attempts: int = DEFAULT_MAX_ATTEMPTS,
         min_attempt_timeout_s: Optional[float] = None,
     ) -> dict:
-        """Finish a started request, forcing only the final retry to flood."""
+        """Finish a started request after its first packet has been sent.
+
+        Earlier retries build fresh packets on the contact's current route.
+        The final retry within the budget floods so the peer returns an observed path.
+        """
         max_attempts = max(1, max_attempts)
         try:
             if deadline is not None:
@@ -802,8 +804,15 @@ class _SendOpsMixin:
             if not result.get("timeout"):
                 return result
 
+            previous_timeout_s = first_timeout_s
             for attempt in range(2, max_attempts + 1):
-                if attempt == max_attempts:
+                remaining = deadline - time.monotonic() if deadline is not None else None
+                if remaining is not None and remaining <= 0:
+                    break
+                final_retry = self._is_final_retry(
+                    attempt, max_attempts, remaining, previous_timeout_s
+                )
+                if final_retry:
                     pkt, packet_tag = self._build_retry_packet(build_packet, proxy, log_label)
                 else:
                     pkt, packet_tag = self._take_built_packet(build_packet)
@@ -831,8 +840,9 @@ class _SendOpsMixin:
                 if deadline is not None:
                     timeout_s = min(timeout_s, max(0.0, deadline - time.monotonic()))
                 result = await wait_for_response(timeout_s)
-                if not result.get("timeout"):
+                if final_retry or not result.get("timeout"):
                     break
+                previous_timeout_s = timeout_s
             return result
         except Exception as e:
             logger.error("%s request error: %s", log_label, e)
@@ -856,8 +866,8 @@ class _SendOpsMixin:
         min_attempt_timeout_s: Optional[float] = None,
     ) -> dict:
         """Send the first packet and return its metadata plus a waiter task."""
-        max_attempts = max(1, max_attempts)
-        deadline = time.monotonic() + total_timeout_s if total_timeout_s is not None else None
+        max_attempts = self._normalize_max_attempts(max_attempts)
+        deadline = self._request_deadline(total_timeout_s)
         try:
             pkt, packet_tag = self._take_built_packet(build_packet)
             if response_tag_registered is not None and packet_tag is not None:
@@ -928,6 +938,7 @@ class _SendOpsMixin:
         min_attempt_timeout_s: Optional[float] = None,
     ) -> dict:
         """Start a login request and return SENT metadata plus its result task."""
+        max_attempts = self._normalize_max_attempts(max_attempts)
         contact = self.contacts.get_by_key(pub_key)
         if not contact:
             return {"success": False, "error": "not_found", "reason": "Contact not found"}
@@ -1197,7 +1208,8 @@ class _SendOpsMixin:
     ) -> dict:
         """Send a login request to a repeater and wait for the response.
 
-        ``max_attempts`` includes the initial send and is clamped to at least one.
+        ``max_attempts`` must be an integer. It includes the initial send and
+        is clamped to at least one.
         With retries enabled, only the final attempt forces a flood.
         ``min_attempt_timeout_s`` raises the adaptive wait up to the radio timeout cap.
         """
@@ -1308,6 +1320,28 @@ class _SendOpsMixin:
             timeout_s = max(timeout_s, min(min_attempt_timeout_s, MAX_TIMEOUT_MILLIS / 1000.0))
         return timeout_s
 
+    @staticmethod
+    def _normalize_max_attempts(max_attempts: int) -> int:
+        if isinstance(max_attempts, bool) or not isinstance(max_attempts, int):
+            raise TypeError("max_attempts must be an integer")
+        return max(1, max_attempts)
+
+    @staticmethod
+    def _request_deadline(total_timeout_s: Optional[float]) -> Optional[float]:
+        if total_timeout_s is not None and total_timeout_s > 0:
+            return time.monotonic() + total_timeout_s
+        return None
+
+    @staticmethod
+    def _is_final_retry(
+        attempt: int, max_attempts: int, remaining: Optional[float], previous_timeout_s: float
+    ) -> bool:
+        # Use the last wait to estimate both this direct retry and another
+        # attempt. Reserve the remaining time for a flood if two waits won't fit.
+        return attempt == max_attempts or (
+            remaining is not None and remaining <= 2 * previous_timeout_s
+        )
+
     async def _request_with_retries(
         self,
         build_packet: Callable[[], tuple[Packet, Optional[int]]],
@@ -1327,18 +1361,25 @@ class _SendOpsMixin:
         ``min_attempt_timeout_s``. A late reply that lands between attempts
         resolves the waiter immediately.
 
-        ``total_timeout_s`` caps the cumulative wait across attempts: the final
-        attempt's wait is clipped to the remaining budget and no new attempt
-        starts once the budget is spent.
+        A positive ``total_timeout_s`` caps the cumulative wait across attempts.
+        Each wait is clipped to the remaining budget and no new attempt starts
+        once the budget is spent.
 
         Only the final retry forces a flood so the peer can return an observed
         path. See :meth:`_build_retry_packet`.
         """
         result: dict = {"timeout": True}
-        max_attempts = max(1, max_attempts)
-        deadline = time.monotonic() + total_timeout_s if total_timeout_s is not None else None
+        max_attempts = self._normalize_max_attempts(max_attempts)
+        deadline = self._request_deadline(total_timeout_s)
+        previous_timeout_s = 0.0
         for attempt in range(1, max_attempts + 1):
-            if attempt == max_attempts and attempt > 1:
+            remaining = deadline - time.monotonic() if deadline is not None else None
+            if remaining is not None and remaining <= 0:
+                break
+            final_retry = attempt > 1 and self._is_final_retry(
+                attempt, max_attempts, remaining, previous_timeout_s
+            )
+            if final_retry:
                 pkt, packet_tag = self._build_retry_packet(build_packet, proxy, log_label)
             else:
                 pkt, packet_tag = self._take_built_packet(build_packet)
@@ -1365,8 +1406,9 @@ class _SendOpsMixin:
             if deadline is not None:
                 timeout_s = min(timeout_s, max(0.0, deadline - time.monotonic()))
             result = await wait_for_response(timeout_s)
-            if not result.get("timeout"):
+            if final_retry or not result.get("timeout"):
                 break
+            previous_timeout_s = timeout_s
         return result
 
     @staticmethod
@@ -1504,6 +1546,7 @@ class _SendOpsMixin:
         min_attempt_timeout_s: Optional[float] = None,
     ) -> dict:
         """Start a protocol request and return SENT metadata plus its result task."""
+        max_attempts = self._normalize_max_attempts(max_attempts)
         contact = self.contacts.get_by_key(pub_key)
         if not contact:
             return {"success": False, "error": "not_found", "reason": "Contact not found"}
@@ -1632,10 +1675,11 @@ class _SendOpsMixin:
     ) -> dict:
         """Send a protocol request for repeater status/stats and wait for its response.
 
-        ``max_attempts`` includes the initial send and is clamped to at least one.
+        ``max_attempts`` must be an integer. It includes the initial send and
+        is clamped to at least one.
         With retries enabled, only the final attempt forces a flood.
         ``min_attempt_timeout_s`` raises the adaptive wait up to the radio timeout
-        cap, subject to the overall ``timeout`` budget.
+        cap, subject to the overall budget when ``timeout`` is positive.
         """
         started = await self._start_status_request(
             pub_key,
@@ -1682,10 +1726,11 @@ class _SendOpsMixin:
     ) -> dict:
         """Send a telemetry request and wait for its response.
 
-        ``max_attempts`` includes the initial send and is clamped to at least one.
+        ``max_attempts`` must be an integer. It includes the initial send and
+        is clamped to at least one.
         With retries enabled, only the final attempt forces a flood.
         ``min_attempt_timeout_s`` raises the adaptive wait up to the radio timeout
-        cap, subject to the overall ``timeout`` budget.
+        cap, subject to the overall budget when ``timeout`` is positive.
         """
         started = await self._start_telemetry_request(
             pub_key,
