@@ -337,6 +337,7 @@ class TestOriginatedPathHashMode:
             log_label="REQ",
             cleanup=None,
             response_tag_registered=None,
+            max_attempts=2,
         )
 
         assert result["success"]

@@ -1753,6 +1753,57 @@ class TestRequestTimeoutCap:
         bridge.contacts.add(contact)
         return bridge, injector, contact
 
+    @pytest.mark.parametrize(
+        "method, args",
+        [
+            ("send_login", ("password",)),
+            ("send_status_request", ()),
+            ("send_telemetry_request", ()),
+        ],
+    )
+    async def test_public_requests_apply_retry_options(self, monkeypatch, method, args):
+        bridge, injector, contact = self._bridge_with_contact()
+        contact.out_path_len = 0
+        bridge.contacts.update(contact)
+        monkeypatch.setattr(bridge, "_response_timeout_s", lambda pkt, proxy: 0.001)
+        finish = AsyncMock(wraps=bridge._finish_started_request)
+        monkeypatch.setattr(bridge, "_finish_started_request", finish)
+
+        result = await getattr(bridge, method)(
+            contact.public_key, *args, max_attempts=1, min_attempt_timeout_s=0.01
+        )
+
+        assert result["success"] is False
+        ((pkt, _),) = injector.calls
+        assert pkt.get_route_type() == ROUTE_TYPE_DIRECT
+        assert finish.await_args.kwargs["first_timeout_s"] == 0.01
+        assert finish.await_args.kwargs["max_attempts"] == 1
+        assert finish.await_args.kwargs["min_attempt_timeout_s"] == 0.01
+
+    async def test_default_request_accepts_original_continuation_signature(self, monkeypatch):
+        bridge, injector, contact = self._bridge_with_contact()
+
+        async def finish(
+            build_packet,
+            wait_for_response,
+            proxy,
+            *,
+            first_timeout_s,
+            deadline,
+            log_label,
+            cleanup,
+            response_tag_registered,
+        ):
+            cleanup()
+            return {"timeout": True}
+
+        monkeypatch.setattr(bridge, "_finish_started_request", finish)
+
+        result = await bridge.send_status_request(contact.public_key)
+
+        assert result["reason"] == "Stats request failed"
+        assert len(injector.calls) == 1
+
     async def test_status_request_stops_at_total_timeout(self):
         bridge, injector, contact = self._bridge_with_contact()
         # Fixed short per-attempt timeout; no response ever arrives.

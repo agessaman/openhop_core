@@ -9,12 +9,15 @@ carries the reciprocal, and nothing else in the stack teaches the route back.
 """
 
 import asyncio
+from types import SimpleNamespace
 
 import pytest
 
+from openhop_core.companion import base_send
 from openhop_core.companion.base_send import _SendOpsMixin
 from openhop_core.companion.contact_store import ContactStore
 from openhop_core.companion.models import Contact
+from openhop_core.companion.timing import MAX_TIMEOUT_MILLIS
 from openhop_core.node.handlers.login_response import LoginResponseHandler
 from openhop_core.node.handlers.protocol_response import ProtocolResponseHandler
 from openhop_core.node.handlers.registry import create_core_handlers
@@ -1019,18 +1022,23 @@ class _RetrySender(_SendOpsMixin):
     hands every attempt to it is this file's.
     """
 
-    def __init__(self):
+    def __init__(self, adaptive_timeout_s=0.001):
         self.sent = []
         self.scoped = []
+        self.hash_modes_applied = []
+        self.adaptive_timeout_s = adaptive_timeout_s
 
     def _apply_flood_scope(self, pkt):
         self.scoped.append(pkt)
 
     def _apply_path_hash_mode(self, pkt):
-        return None
+        self.hash_modes_applied.append(pkt)
 
     def _response_timeout_s(self, pkt, proxy):
-        return 0.001
+        return self.adaptive_timeout_s
+
+    def _spawn_background_task(self, coro, _label):
+        return asyncio.create_task(coro)
 
     async def _send_packet(self, pkt, wait_for_ack=False, expected_crc=None):
         self.sent.append(pkt)
@@ -1039,8 +1047,11 @@ class _RetrySender(_SendOpsMixin):
 
 def _req_builder(proxy):
     """Build a REQ the way PacketBuilder does: route chosen from out_path_len."""
+    tag = 0
 
     def _build():
+        nonlocal tag
+        tag += 1
         pkt = Packet()
         route = ROUTE_TYPE_DIRECT if proxy.out_path_len >= 0 else ROUTE_TYPE_FLOOD
         pkt.header = (PAYLOAD_TYPE_RESPONSE << 2) | route
@@ -1052,7 +1063,7 @@ def _req_builder(proxy):
         else:
             pkt.path = bytearray()
             pkt.path_len = 0
-        return pkt, None
+        return pkt, tag
 
     return _build
 
@@ -1163,49 +1174,120 @@ def test_retry_packet_tolerates_a_proxy_that_cannot_be_masked():
     assert proxy.out_path_len == OUT_PATH_LEN
 
 
-@pytest.mark.asyncio
-async def test_request_retry_loop_floods_every_attempt_after_the_first():
-    """Covers the wiring in _request_with_retries: the first attempt keeps the
-    contact's route, every retry floods so a reply can be observed."""
-    proxy = _Proxy()
-    sender = _RetrySender()
+@pytest.fixture(params=["started", "blocking"])
+def send_request(request):
+    async def send(sender, proxy, wait, *, total_timeout_s=None, **options):
+        if request.param == "started":
+            started = await sender._start_request(
+                _req_builder(proxy),
+                wait,
+                proxy,
+                total_timeout_s=total_timeout_s,
+                log_label="REQ",
+                **options,
+            )
+            assert started["success"]
+            return await started["task"]
+        return await sender._request_with_retries(
+            _req_builder(proxy), wait, proxy, total_timeout_s=total_timeout_s, **options
+        )
 
-    result = await sender._request_with_retries(
-        _req_builder(proxy), _always_timeout, proxy, log_label="REQ"
+    return send
+
+
+@pytest.mark.parametrize(
+    "options, out_path_len, floods",
+    [
+        ({}, OUT_PATH_LEN, [False, False, True]),
+        ({"max_attempts": 1}, OUT_PATH_LEN, [False]),
+        ({"max_attempts": 0}, OUT_PATH_LEN, [False]),
+        ({"max_attempts": 2}, OUT_PATH_LEN, [False, True]),
+        ({}, -1, [True, True, True]),
+    ],
+)
+async def test_request_retry_routes(send_request, options, out_path_len, floods, caplog):
+    proxy = _Proxy(out_path_len=out_path_len)
+    sender = _RetrySender()
+    tags = []
+
+    with caplog.at_level("DEBUG", logger="CompanionBase"):
+        result = await send_request(
+            sender, proxy, _always_timeout, response_tag_registered=tags.append, **options
+        )
+
+    assert result["timeout"] is True
+    assert [p.is_route_flood() for p in sender.sent] == floods
+    assert [bytes(p.path) for p in sender.sent] == [b"" if flood else OUT_PATH for flood in floods]
+    assert len({id(p) for p in sender.sent}) == len(floods)
+    assert tags == list(range(1, len(floods) + 1))
+    assert proxy.out_path_len == out_path_len
+    assert sender.scoped == sender.hash_modes_applied == sender.sent
+    attempts = [
+        message.split("attempt=")[1].split()[0]
+        for message in caplog.messages
+        if "[PATHDIAG]" in message and "attempt=" in message
+    ]
+    assert attempts == [f"{n}/{len(floods)}" for n in tags]
+
+
+@pytest.mark.parametrize(
+    "adaptive, options, budget, expected_waits",
+    [
+        (1.5, {}, None, [1.5, 1.5, 1.5]),
+        (1.5, {"min_attempt_timeout_s": 2.0}, None, [2.0, 2.0, 2.0]),
+        (3.0, {"min_attempt_timeout_s": 2.0}, None, [3.0, 3.0, 3.0]),
+        (1.5, {"min_attempt_timeout_s": 60.0}, None, [MAX_TIMEOUT_MILLIS / 1000] * 3),
+        (1.5, {"min_attempt_timeout_s": 4.0}, 2.0, [2.0]),
+        (1.5, {"min_attempt_timeout_s": 4.0}, 6.0, [4.0, 2.0]),
+    ],
+)
+async def test_request_timeout_floor(
+    send_request, monkeypatch, adaptive, options, budget, expected_waits
+):
+    now = 100.0
+    waits = []
+    monkeypatch.setattr(base_send, "time", SimpleNamespace(monotonic=lambda: now))
+
+    async def wait(timeout_s):
+        nonlocal now
+        waits.append(timeout_s)
+        now += timeout_s
+        return {"timeout": True}
+
+    sender = _RetrySender(adaptive)
+    result = await send_request(sender, _Proxy(), wait, total_timeout_s=budget, **options)
+
+    assert result["timeout"] is True
+    assert waits == expected_waits
+    assert len(sender.sent) == len(expected_waits)
+
+
+async def test_request_budget_accounts_for_send_time(send_request, monkeypatch):
+    now = 100.0
+    waits = []
+    monkeypatch.setattr(base_send, "time", SimpleNamespace(monotonic=lambda: now))
+    sender = _RetrySender()
+    send_packet = sender._send_packet
+
+    async def slow_send(pkt, *, wait_for_ack):
+        nonlocal now
+        now += 1.0
+        return await send_packet(pkt, wait_for_ack=wait_for_ack)
+
+    async def wait(timeout_s):
+        nonlocal now
+        waits.append(timeout_s)
+        now += timeout_s
+        return {"timeout": True}
+
+    monkeypatch.setattr(sender, "_send_packet", slow_send)
+    result = await send_request(
+        sender, _Proxy(), wait, total_timeout_s=5.0, min_attempt_timeout_s=2.0
     )
 
     assert result["timeout"] is True
-    assert len(sender.sent) >= 2
-    assert not sender.sent[0].is_route_flood(), "first attempt keeps the stored route"
-    assert all(p.is_route_flood() for p in sender.sent[1:]), "every retry floods"
-    assert proxy.out_path_len == OUT_PATH_LEN
-    # Firmware sends every one of these through sendFloodScoped(recipient, pkt),
-    # so every attempt -- retries included -- must reach the scope resolver.
-    assert sender.scoped == sender.sent
-
-
-@pytest.mark.asyncio
-async def test_started_request_retry_loop_floods_every_retry():
-    """Same coverage for the background continuation used by the frame-server
-    API path (_finish_started_request), whose first attempt is already sent."""
-    proxy = _Proxy()
-    sender = _RetrySender()
-
-    await sender._finish_started_request(
-        _req_builder(proxy),
-        _always_timeout,
-        proxy,
-        first_timeout_s=0.001,
-        deadline=None,
-        log_label="REQ",
-        cleanup=None,
-        response_tag_registered=None,
-    )
-
-    assert sender.sent, "the continuation must retry"
-    assert all(p.is_route_flood() for p in sender.sent), "every retry floods"
-    assert proxy.out_path_len == OUT_PATH_LEN
-    assert sender.scoped == sender.sent
+    assert waits == [2.0, 1.0]
+    assert len(sender.sent) == len(waits)
 
 
 # --------------------------------------------------------------------------- #

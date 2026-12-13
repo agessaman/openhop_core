@@ -860,12 +860,10 @@ class TestBridgeRequestsCarryTheirOwnScope:
 
     @pytest.mark.asyncio
     async def test_bridge_retry_is_scoped_with_the_bridge_key(self):
-        """[fails pre-fix] The forced-flood retry takes the bridge's region too.
+        """The final attempt takes the bridge's region when it floods.
 
-        The retry is the packet that most needs to land: the first attempt
-        already failed. It comes back from _build_retry_packet un-scoped by
-        design, so it is the caller's _apply_flood_scope that has to put the
-        bridge's region on it -- not the host repeater's, and not nothing.
+        _build_retry_packet returns an unscoped packet so the caller's
+        _apply_flood_scope can apply the bridge's region before injection.
         """
         bridge, sink, key, bridge_key = await self._bridge_over_a_scoped_repeater()
         try:
@@ -880,11 +878,11 @@ class TestBridgeRequestsCarryTheirOwnScope:
             # the routing and scoping under test are unaffected by its length.
             bridge._response_timeout_s = lambda pkt, proxy: 0.05
 
-            # Attempt 1 goes DIRECT down the stored route; the retry floods.
+            # The first two attempts use the stored route. The final attempt floods.
             task = asyncio.ensure_future(bridge.send_status_request(key, timeout=30.0))
             try:
                 for _ in range(600):
-                    if len(sink.sent) >= 2:
+                    if len(sink.sent) >= 3:
                         break
                     await asyncio.sleep(0.01)
             finally:
@@ -897,14 +895,15 @@ class TestBridgeRequestsCarryTheirOwnScope:
                     with contextlib.suppress(BaseException):
                         await bt
 
-            assert len(sink.sent) >= 2, "expected a first attempt and a retry"
-            first = Packet()
-            first.read_from(sink.sent[0])
-            assert first.get_route_type() == ROUTE_TYPE_DIRECT, "attempt 1 should take the route"
+            assert len(sink.sent) == 3
+            for raw in sink.sent[:2]:
+                direct = Packet()
+                assert direct.read_from(raw)
+                assert direct.get_route_type() == ROUTE_TYPE_DIRECT
 
-            retry = Packet()
-            retry.read_from(sink.sent[1])
-            self._assert_bridge_scoped(retry, bridge_key, "retry")
+            final = Packet()
+            assert final.read_from(sink.sent[2])
+            self._assert_bridge_scoped(final, bridge_key, "final attempt")
         finally:
             await bridge.stop()
 
